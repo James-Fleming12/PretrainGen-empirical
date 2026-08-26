@@ -1,7 +1,8 @@
-"""Small MLP / CNN encoders used across experiments."""
+"""Small MLP / CNN / ResNet / Transformer encoders used across experiments."""
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class MLP(nn.Module):
@@ -43,6 +44,76 @@ class SmallCNN(nn.Module):
     def forward(self, x):
         z = self.features(x)
         return self.classifier(z) if self.classifier is not None else z
+
+
+class ResBlock(nn.Module):
+    def __init__(self, cin, cout, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(cin, cout, 3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(cout)
+        self.conv2 = nn.Conv2d(cout, cout, 3, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(cout)
+        self.short = None
+        if stride != 1 or cin != cout:
+            self.short = nn.Sequential(
+                nn.Conv2d(cin, cout, 1, stride=stride, bias=False),
+                nn.BatchNorm2d(cout))
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out = out + (self.short(x) if self.short is not None else x)
+        return F.relu(out)
+
+
+class ResNetish(nn.Module):
+    """Small ResNet-style CNN (3 stages, BatchNorm) for the scale study."""
+
+    def __init__(self, in_ch=3, width=32, out_dim=64):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_ch, width, 3, padding=1, bias=False),
+            nn.BatchNorm2d(width), nn.ReLU())
+        self.layer1 = ResBlock(width, width)
+        self.layer2 = ResBlock(width, width * 2, stride=2)
+        self.layer3 = ResBlock(width * 2, width * 4, stride=2)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.proj = nn.Linear(width * 4, out_dim)
+        self.out_dim = out_dim
+
+    def features(self, x):
+        h = self.layer3(self.layer2(self.layer1(self.stem(x))))
+        return self.proj(self.pool(h).flatten(1))
+
+    def forward(self, x):
+        return self.features(x)
+
+
+class TinyTransformer(nn.Module):
+    """Small pre-norm transformer encoder for synthetic sequences."""
+
+    def __init__(self, vocab=16, d=128, depth=2, heads=4, ff=256,
+                 max_len=64, out_dim=64):
+        super().__init__()
+        self.tok = nn.Embedding(vocab, d)
+        self.pos = nn.Embedding(max_len, d)
+        layer = nn.TransformerEncoderLayer(d, heads, ff, batch_first=True,
+                                           norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, depth)
+        self.ln = nn.LayerNorm(d)
+        self.proj = nn.Linear(d, out_dim)
+        self.out_dim = out_dim
+        self.max_len = max_len
+
+    def features(self, x):
+        B, L = x.shape
+        pos = torch.arange(L, device=x.device)
+        h = self.tok(x) + self.pos(pos)[None]
+        h = self.enc(h)
+        return self.proj(self.ln(h.mean(1)))
+
+    def forward(self, x):
+        return self.features(x)
 
 
 def rescale_relu_net(model, alphas):

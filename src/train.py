@@ -14,8 +14,11 @@ import torch.nn.functional as F
 from src import data as D
 from src import losses as L
 from src import metrics as M
-from src.models import MLP, SmallCNN
+from src.attacks import adv_accuracy, pgd, pgd_attack
+from src.models import MLP, ResNetish, SmallCNN, TinyTransformer
 from src.optim import make_optimizer
+
+ARCH_OVERRIDES = ("arch", "hidden", "z_dim", "width", "depth", "d_model")
 
 
 # ---------------------------------------------------------------------------
@@ -71,9 +74,19 @@ class ContrastiveNet(nn.Module):
 
 
 def make_backbone(cfg):
-    if cfg.get("arch", "mlp") == "mlp":
+    arch = cfg.get("arch", "mlp")
+    if arch == "mlp":
         return MLP(cfg["input_dim"], hidden=tuple(cfg.get("hidden", (256, 256))),
                    out_dim=cfg.get("z_dim", 64))
+    if arch == "resnet":
+        return ResNetish(in_ch=cfg["input_shape"][0],
+                         width=cfg.get("width", 32),
+                         out_dim=cfg.get("z_dim", 64))
+    if arch == "transformer":
+        return TinyTransformer(vocab=cfg["vocab"], d=cfg.get("d_model", 128),
+                               depth=cfg.get("depth", 2),
+                               max_len=cfg["max_len"],
+                               out_dim=cfg.get("z_dim", 64))
     in_shape = cfg["input_shape"]
     return SmallCNN(in_ch=in_shape[0], out_dim=cfg.get("z_dim", 64))
 
@@ -82,6 +95,10 @@ def make_full_dataset(name, seed):
     if name == "shapes":
         ds = D.make_shapes(seed=seed)
         ds["meta"]["arch"] = "cnn"
+        return ds
+    if name == "shapes64":
+        ds = D.make_shapes(seed=seed, img=64)
+        ds["meta"]["arch"] = "resnet"
         return ds
     return D.DATASET_BUILDERS[name](seed=seed)
 
@@ -106,8 +123,11 @@ def apply_label_noise(y, rate, n_classes, seed):
 
 
 def _get_views(ds_meta, xb, rng):
-    if ds_meta.get("arch") == "cnn":
+    arch = ds_meta.get("arch")
+    if arch == "cnn" or arch == "resnet":
         return D.aug_images(xb)
+    if arch == "transformer":
+        return D.aug_sequences(xb, ds_meta["vocab"])
     return D.aug_vector(xb.cpu().numpy(), strength=0.15, rng=rng)
 
 
@@ -139,7 +159,7 @@ def train_discriminative(cfg, ds, dev):
     bs = cfg.get("batch_size", 256)
 
     def loss_fn(logits, yb):
-        if method in ("ce", "sam_ce"):
+        if method in ("ce", "sam_ce", "adv_ce"):
             return L.ce_loss(logits, yb, label_smoothing=0.0)
         if method == "ls":
             return L.ce_loss(logits, yb, label_smoothing=cfg.get("ls_eps", 0.1))
@@ -147,13 +167,24 @@ def train_discriminative(cfg, ds, dev):
             raise RuntimeError("handled separately")
         raise ValueError(method)
 
+    is_image = meta.get("arch") in ("cnn", "resnet")
+    adv_clamp = (0.0, 1.0) if is_image else None
+    adv_eps = cfg.get("adv_eps", 0.5)
+
     epochs = cfg.get("epochs", 40)
     t0 = time.time()
     for ep in range(epochs):
         net.train()
         for idx in _minibatches(len(x_tr), bs, gen):
             xb, yb = x_tr[idx], y_tr[idx]
-            if hasattr(opt, "first_step"):  # SAM two-step
+            if method == "adv_ce":  # PGD adversarial training
+                opt.zero_grad()
+                xb_adv = pgd_attack(net, xb, yb,
+                                    lambda o, yy: F.cross_entropy(o, yy),
+                                    eps=adv_eps, steps=3, clamp=adv_clamp)
+                loss_fn(net(xb_adv), yb).backward()
+                opt.step()
+            elif hasattr(opt, "first_step"):  # SAM two-step
                 opt.zero_grad()
                 if method == "lm":
                     loss = cosface(net.features(xb), yb)
@@ -198,8 +229,10 @@ def train_contrastive(cfg, ds, dev):
         y_tr = apply_label_noise(y_tr, cfg.get("label_noise", 0.0),
                                  meta["n_classes"], cfg["seed"])
 
-    backbone = make_backbone({**meta}).to(dev)
+    backbone = make_backbone({**meta, **{k: v for k, v in cfg.items()
+                                          if k in ARCH_OVERRIDES}}).to(dev)
     net = ContrastiveNet(backbone).to(dev)
+    eff_meta = {**meta, **{k: v for k, v in cfg.items() if k in ("arch",)}}
     opt = make_optimizer(cfg.get("optimizer", "adamw"), net, lr=cfg.get("lr", 1e-3),
                          wd=cfg.get("wd", 1e-4))
     gen = torch.Generator().manual_seed(cfg["seed"])
@@ -208,11 +241,15 @@ def train_contrastive(cfg, ds, dev):
 
     epochs = cfg.get("epochs", 60)
     t0 = time.time()
+    use_acl = cfg["method"] == "acl"
+    adv_eps = cfg.get("adv_eps", 0.5)
+    is_image = meta.get("arch") in ("cnn", "resnet")
+    adv_clamp = (0.0, 1.0) if is_image else None
     for ep in range(epochs):
         net.train()
         for idx in _minibatches(len(x_tr), bs, gen):
             xb = x_tr[idx]
-            v1, v2 = _get_views(meta, xb, np.random.default_rng(cfg["seed"] + ep))
+            v1, v2 = _get_views(eff_meta, xb, np.random.default_rng(cfg["seed"] + ep))
             v1, v2 = v1.to(dev), v2.to(dev)
             opt.zero_grad()
             if cfg["method"] == "supcon":
@@ -220,6 +257,16 @@ def train_contrastive(cfg, ds, dev):
                 z = torch.cat([net.forward_proj(v1), net.forward_proj(v2)])
                 ycat = torch.cat([yb, yb])
                 loss = L.supcon_loss(z, ycat, temperature=T)
+            elif use_acl:
+                # adversarial view: perturb v2 to maximize InfoNCE vs benign v1
+                v2_adv = pgd(
+                    lambda vp: L.simclr_loss(
+                        net.forward_proj(v1).detach(), net.forward_proj(vp),
+                        temperature=cfg.get("temp", 0.2)),
+                    v2, eps=adv_eps, steps=3, clamp=adv_clamp)
+                loss = L.acl_loss(net.forward_proj(v1), net.forward_proj(v2_adv),
+                                  temperature=cfg.get("temp", 0.2),
+                                  beta=cfg.get("acl_beta", 1.0))
             else:
                 loss = L.simclr_loss(net.forward_proj(v1), net.forward_proj(v2),
                                      temperature=cfg.get("temp", 0.2))
@@ -267,15 +314,39 @@ def evaluate(cfg, ds, trained, dev):
     row = {}
     net = trained["net"]
     is_probe_based = "probe" in trained
-    sigmas = cfg.get("noise_sigmas", [0.0, 0.25, 0.5, 1.0, 2.0])
+    if cfg.get("noise_sigmas") is not None:
+        sigmas = list(cfg["noise_sigmas"])
+    elif meta.get("arch") == "transformer":
+        sigmas = [0.0, 0.05, 0.1, 0.2, 0.4]  # token-corruption probabilities
+    else:
+        sigmas = [0.0, 0.25, 0.5, 1.0, 2.0]
 
     x_te = torch.as_tensor(ds["x_test"], device=dev)
     y_te = torch.as_tensor(ds["y_test"], device=dev, dtype=torch.long)
 
     row["id_acc"] = M.accuracy(net, x_te, y_te)
 
-    # --- robustness: test-time input noise ---
-    accs = M.noise_curve(net, x_te, y_te, sigmas)
+    # --- adversarial robustness (optional, iteration 1) ---
+    adv_eps_list = cfg.get("adv_eps_list")
+    if adv_eps_list:
+        is_image = meta.get("arch") in ("cnn", "resnet")
+        clamp = (0.0, 1.0) if is_image else None
+        ce = lambda o, yy: F.cross_entropy(o, yy)
+        accs_eps = []
+        for e in adv_eps_list:
+            a = adv_accuracy(net, x_te, y_te, ce, eps=e, steps=7,
+                             clamp=clamp)
+            row[f"adv_acc_eps{e}"] = a
+            accs_eps.append(a)
+        row["adv_auc"] = M.area_under_curve(adv_eps_list, accs_eps)
+
+    # --- robustness: test-time input noise (Gaussian; token corruption for
+    #     discrete sequences, where additive noise is undefined) ---
+    if meta.get("arch") == "transformer":
+        accs = {s: M.accuracy(net, D.corrupt_tokens(x_te, s, meta["vocab"]),
+                              y_te) for s in sigmas}
+    else:
+        accs = M.noise_curve(net, x_te, y_te, sigmas)
     for s in sigmas:
         row[f"acc_noise{s}"] = accs[s]
     row["noise_auc"] = M.area_under_curve(list(accs.keys()), list(accs.values()))
@@ -306,6 +377,14 @@ def evaluate(cfg, ds, trained, dev):
         row.update(M.ncd_metrics(Zn, yn.cpu().numpy(), Zk, y_np, seed=cfg["seed"]))
         row["sep_ratio_novel"] = M.sep_ratio(Zn, yn.cpu().numpy())
         row["eff_rank_novel"] = M.effective_rank(Zn)
+
+        # SCAN-style self-labeling refinement (optional, iteration 3)
+        if cfg.get("selflabel"):
+            from src.selflabel import scan_selflabel
+            row.update(scan_selflabel(Zn, yn.cpu().numpy(),
+                                      seed=cfg["seed"],
+                                      thresh=cfg.get("sl_thresh", 0.95),
+                                      temp=cfg.get("sl_temp", 0.05)))
 
         # few-shot linear probe on novel classes (support/query split)
         rng = np.random.default_rng(cfg["seed"])
@@ -346,7 +425,7 @@ def run_config(cfg):
     dev = get_device()
     ds = make_full_dataset(cfg["dataset"], cfg["seed"])
 
-    if cfg["method"] in ("supcon", "simclr"):
+    if cfg["method"] in ("supcon", "simclr", "acl"):
         trained = train_contrastive(cfg, ds, dev)
     else:
         trained = train_discriminative(cfg, ds, dev)

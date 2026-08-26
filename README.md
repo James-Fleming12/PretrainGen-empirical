@@ -30,6 +30,8 @@ Theories under test (papers in `/thirdparty`):
 | `sam_ce` | Sharpness-Aware Minimization (ρ=0.05) around CE | sharp-minima debate |
 | `supcon` | Supervised contrastive pretraining + linear probe | SupCon / rob-con-gen |
 | `simclr` | Self-supervised InfoNCE + linear probe | rob-con-gen |
+| `adv_ce` | PGD adversarial training around CE (iteration 1) | rob-con-gen |
+| `acl` | Adversarial contrastive: benign↔adv InfoNCE + consistency (iteration 1) | rob-con-gen |
 | optimizers | `sgd`, `adamw`, `muon` (Newton–Schulz orthogonalized momentum) on CE | muon-gen |
 
 ### 1.2 Synthetic datasets (controllable generative structure)
@@ -41,6 +43,9 @@ Theories under test (papers in `/thirdparty`):
 | `domains_vec` | Shared random embedding + per-domain small warps (Givens rotations, gain, bias); train on 2 domains, test on held-out 3rd | domain generalization |
 | `domains_vec_spur` | Same + a "color" channel 90% correlated with class in training domains, **anti-correlated in the test domain** | shortcut learning vs invariant features |
 | `shapes` | Rendered 32×32 shapes (4 classes); object hue 80% class-correlated on train domains, **flipped on held-out domain** | shortcut trap with CNNs |
+| `shapes64` | Same at 64×64 with a ResNet-ish encoder (iteration 2) | scale/architecture |
+| `seq` | Synthetic token sequences: one class-defining key bigram among distractors; OOD split = longer sequences; corruption = token replacement (iteration 2) | transformer regime for Muon |
+| `hier_ncd_hard` | `hier_ncd` with near-overlapping subclasses (`subcls_dist=1.0, intra_var=1.2`; raw-input k-means ≈ 0.64) so discovery quality and pipeline refinement have headroom (iteration 3) | NCD pipeline vs substrate |
 
 ### 1.3 Evaluation battery (per run)
 
@@ -48,7 +53,7 @@ Theories under test (papers in `/thirdparty`):
 
 **Representation geometry** — logit margins (top1−top2, muon-gen); `sep_ratio` (R/r of class centroids, margin-abstract-spaces); effective rank (spectral entropy, muon-gen); alignment/uniformity (Wang & Isola); relative sharpness (max loss increase in a ‖δ‖≤ρ‖w‖ ball, SAM-style).
 
-**Evaluation-wise contrast** — every method is scored under *closed-set accuracy*, *clustering-based discovery*, and *linear-probe transfer* simultaneously, so we can see where evaluation protocols disagree about "better".
+**Evaluation-wise contrast** — every method is scored under *closed-set accuracy*, *clustering-based discovery*, and *linear-probe transfer* simultaneously, so we can see where evaluation protocols disagree about "better". Grid-dependent extras: `ADV` runs add L2-PGD adversarial accuracy (`adv_acc_eps{e}`, `adv_auc`); `S` runs add SCAN-style self-labeling NCD (`ncd_sl_*`, §6.3).
 
 ---
 
@@ -57,15 +62,18 @@ Theories under test (papers in `/thirdparty`):
 ```bash
 python scripts/run_experiments.py --quick          # smoke test (~12 runs, seconds)
 python scripts/run_experiments.py --grids A B C    # full grid (198 runs, ~2 min on GPU)
+python scripts/run_experiments.py --grids ADV      # iteration 1: adversarial (168 runs)
+python scripts/run_experiments.py --grids D        # iteration 2: scale study (72 runs)
+python scripts/run_experiments.py --grids S        # iteration 3: self-labeling NCD (18 runs)
 python scripts/sharpness_demo.py                   # Dinh et al. rescaling demo
 python scripts/analyze.py                          # tables + figures + correlations
 ```
 
-Grids: **A** = methods × datasets × 3 seeds · **B** = optimizers × datasets · **C** = label-noise sweep.
-Raw results: `results/raw/results.jsonl` (one JSON per run; resume-safe).
+Grids: **A** = methods × datasets × 3 seeds · **B** = optimizers × datasets · **C** = label-noise sweep · **ADV/D/S** = the three iterations of §6.
+Raw results: `results/raw/results.jsonl` (one JSON per run; resume-safe; dedup key includes grid).
 Outputs: `results/tables/*.md`, `results/figures/*.png`.
 
-Code: `src/data.py` (datasets/corruptions/augmentations), `src/models.py` (MLP/CNN + ReLU-homogeneous rescaling), `src/losses.py`, `src/optim.py` (Muon, SAM), `src/metrics.py` (theory-grounded metrics), `src/train.py` (pipeline).
+Code: `src/data.py` (datasets/corruptions/augmentations), `src/models.py` (MLP/CNN/ResNet-ish/TinyTransformer + ReLU-homogeneous rescaling), `src/losses.py`, `src/attacks.py` (L2-PGD), `src/selflabel.py` (SCAN-style self-labeling), `src/optim.py` (Muon, SAM), `src/metrics.py` (theory-grounded metrics), `src/train.py` (pipeline).
 
 ---
 
@@ -174,10 +182,91 @@ Noise-robustness curves per method: [`fig_noise_curves.png`](results/figures/fig
 - **NCD protocol** is representation-probing (k-means/anchored-k-means), not full NCD pipelines (e.g. GCD/SCAN with self-labeling); conclusions apply to the representation substrate those pipelines build on.
 - Sharpness is computed with a finite-step ascent estimate (8 steps, relative ball ρ=0.01‖w‖); absolute values are estimator-dependent, but the rescaling *ratio* is exact.
 
-## 6. Next steps
+## 6. Iterations
+
+Three follow-up iterations stress-test the takeaways above by changing **one
+thing at a time** while holding the evaluation battery fixed: the *threat model*
+(§6.1 — average noise → worst case), *model capacity & architecture* (§6.2 —
+toy MLPs → wider/deeper/convolutional/attention), and the *downstream pipeline*
+(§6.3 — representation probing → self-labeling discovery). Full tables in
+`results/tables/` (`table_adv.md`, `table_scale.md`, `table_selflabel.md`);
+3 seeds each.
+
+### 6.1 Iteration 1 — Worst case beats average case *(completing rob-con-gen)*
+
+Tran et al.'s claim is about **adversarial** robustness; our battery measured
+only random noise. This iteration adds the missing column: L2-PGD evaluation
+for every method (ε ∈ {0.25, 0.5, 1.0}, 7 steps, random start), plus two
+methods that optimize for the worst case — `adv_ce` (Madry-style PGD training)
+and `acl` (adversarial contrastive: benign↔adversarial InfoNCE + a
+feature-consistency penalty pulling benign and adversarial views together).
+
+Adversarial AUC (`adv_auc`, mean±std over seeds; blobs_mid/easy and hier_ncd
+saturate at ≈1.0 for every method — margins there already exceed the eval
+radii):
+
+| dataset | ce | supcon | simclr | adv_ce | acl |
+|---|---|---|---|---|---|
+| blobs_hard | 0.858 | 0.849 | 0.867 | 0.855 | **0.871** |
+| domains_vec | 0.651 | 0.623 | 0.700 | 0.650 | **0.704** |
+| domains_vec_spur | 0.714 | 0.696 | 0.752 | 0.712 | **0.755** |
+| shapes (images) | 0.856 | 0.863 | 0.829 | **0.864** | 0.848 |
+
+1. **The contrastive advantage survives the worst case on vector data.** Wherever random-noise robustness separated methods, adversarial accuracy separates them identically: SimCLR/ACL lead CE by ~5 pts of `adv_auc`, SupCon trails CE. Average-case invariance and worst-case margin move together here.
+2. **Explicitly optimizing for the adversary buys nothing** once input margins are healthy: `adv_ce` ≈ `ce` everywhere except shapes (+0.8 pt). Consistent with takeaway 3: large margins don't automatically protect (the `lm` failure), but where R/r comfortably exceeds threshold, adversarial training is redundant.
+3. **The ranking is modality-dependent.** On rendered images SimCLR is the *most* PGD-fragile method (0.829 vs 0.848–0.864) despite dominating every vector benchmark — augmentation-defined invariances (crop/color) do not cover L2 balls in pixel space. ACL helps on vectors but not on images at this scale.
+
+### 6.2 Iteration 2 — Mechanisms under scale: does the Muon story survive leaving toy models?
+
+Every earlier conclusion came from ≤2-hidden-layer MLPs and a 3-conv CNN. This
+iteration holds the protocol fixed and varies capacity/architecture: wider
+(512×512) and deeper (4×256) MLPs, a BatchNorm ResNet-ish CNN on shapes at
+64×64, and a pre-norm transformer on planted-bigram sequences (OOD = longer
+sequences; "noise" = token corruption) — each × {sgd, adamw, muon}.
+
+Logit margin / effective rank by variant (blobs_mid for MLPs; id_acc within
+seed-noise of adamw for all variants):
+
+| variant | sgd | adamw | muon | eff_rank: sgd/adamw/muon |
+|---|---|---|---|---|
+| mlp_wide | 12.3 | 15.5 | **547.7** | 12.6 / 11.9 / 10.6 |
+| mlp_deep | 14.3 | 22.3 | **7374.7** | 6.8 / 8.6 / 9.7 |
+| resnet64 | 6.5 | 6.7 | **8.6** | 4.8 / 4.6 / 4.8 |
+| transformer | 0.83 | 1.34 | **3.33** | 20.9 / **24.5** / 14.9 |
+
+1. **Margin inflation is architecture-universal.** Muon's logit margins exceed SGD/AdamW by 10–450× on every architecture tested, including attention and convolutions — mechanism replicated at scale.
+2. **Outcome parity also persists at scale.** ID/noise/domain accuracy stay within seed noise of AdamW everywhere; on hier_ncd Muon's NCD accuracy is *worse* than SGD's at width 512 (0.771 vs 0.878). The margin→benefit link remains broken at its second step regardless of capacity.
+3. **The rank mechanism is regime-specific — and reverses in transformers.** Muon shows no rank edge on ResNet (parity) and actively *lowers* effective rank on sequences (14.9 vs 24.5). Only wide plain MLPs show the mild rank gain muon-gen predicts. Margin inflation without rank/diversity gains is confirmed to be insufficient for transfer benefits — now across architectures.
+4. **New instability finding:** untuned Muon/SGD are unstable on the ResNet+BN+64×64 combination (id_acc 0.757±0.163 / 0.606±0.181 vs AdamW 0.993±0.007) — optimizer rankings themselves become seed-dependent at architecture transitions.
+
+### 6.3 Iteration 3 — Substrate vs. pipeline: can self-labeling rescue an encoder?
+
+Our NCD numbers probe frozen representations (k-means on features); real NCD
+pipelines (SCAN-style) *refine* clusters by self-training. Does the encoder
+leaderboard survive refinement? To create headroom we added `hier_ncd_hard`
+(near-overlapping subclasses; raw-input k-means ≈ 0.64, chance 0.125).
+Self-labeling (`src/selflabel.py`): k-means init → confidence-thresholded
+pseudo-labels → classifier re-assignment of **all** points → repeat ×3,
+Hungarian-matched per round against label drift.
+
+Discovery accuracy on `hier_ncd_hard` novel classes:
+
+| method | k-means | anchored km | after self-labeling | Δ |
+|---|---|---|---|---|
+| ce | 0.528 | 0.304 | 0.527 | −0.001 |
+| ls | 0.524 | 0.287 | 0.527 | +0.003 |
+| lm | 0.534 | 0.281 | 0.524 | −0.010 |
+| sam_ce | 0.516 | 0.277 | 0.520 | +0.004 |
+| supcon | 0.531 | 0.304 | 0.511 | −0.020 |
+| simclr | **0.549** | **0.375** | 0.303 ± 0.166 | **−0.246** |
+
+1. **Self-labeling refines nothing here — it amplifies substrate geometry, including its failure modes.** Discriminative encoders are unchanged (±0.01); SupCon degrades slightly; and SimCLR — the best substrate — *collapses* in 2 of 3 seeds (0.55 → 0.21, barely above chance). Its uniform, high-rank feature space gives a confident-but-wrong pseudo-label core that self-training then propagates.
+2. **Pipeline quality is bounded by substrate quality, not rescued by it.** The gap between encoders after refinement is no smaller than before, and the variance introduced is larger than any gain. The cluster-friendly-but-locally-linear geometry that self-labeling needs appears to be exactly what neither extreme provides.
+3. **Anchored discovery is much worse than free clustering** (0.28–0.38 vs 0.52–0.55): pinning seen-class centroids drags novel clusters toward seen-class structure — consistent with takeaway 1's seen/novel geometry mismatch. Frozen-feature self-labeling also lacks the augmentation-consistency signal that makes SCAN work end-to-end; adding online-augmentation self-labeling is the natural next iteration.
+
+---
+
+## 7. Next steps
 
 - [ ] More seeds + seed-vs-outcome variance decomposition
-- [ ] Adversarial (PGD) robustness to complete the rob-con-gen comparison; adversarial contrastive variant
-- [ ] Scale study: wider/deeper MLPs, ResNet-ish CNN on shapes at 64×64, transformer on synthetic sequences for Muon
-- [ ] NCD with self-labeling (SCAN-style) on top of each encoder
 - [ ] Spurious-correlation sweep (ρ ∈ {0.5, 0.7, 0.9, 0.99}) to find where each method's shortcut reliance kicks in

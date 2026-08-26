@@ -26,11 +26,12 @@ TAB = os.path.join(ROOT, "results", "tables")
 FIG = os.path.join(ROOT, "results", "figures")
 
 DS_ORDER = ["blobs_hard", "blobs_mid", "blobs_easy", "hier_ncd",
-            "domains_vec", "domains_vec_spur", "shapes"]
-METHOD_ORDER = ["ce", "ls", "lm", "sam_ce", "supcon", "simclr"]
+            "domains_vec", "domains_vec_spur", "shapes", "shapes64", "seq"]
+METHOD_ORDER = ["ce", "ls", "lm", "sam_ce", "supcon", "simclr", "adv_ce", "acl"]
 
 COLS = ["id_acc", "noise_auc", "domain_acc",
-        "ncd_km_acc", "ncd_anchor_acc", "novel_probe_acc",
+        "ncd_km_acc", "ncd_anchor_acc", "novel_probe_acc", "ncd_sl_acc",
+        "adv_auc",
         "logit_margin_mean", "sep_ratio", "eff_rank", "uniformity"]
 
 
@@ -66,12 +67,12 @@ def main():
     df = pd.read_json(os.path.join(RAW, "results.jsonl"), lines=True)
     df["optimizer"] = df.get("optimizer", "adamw").fillna("adamw")
     df["label_noise"] = df.get("label_noise", 0.0).fillna(0.0)
+    df["grid"] = df.get("grid", "A").fillna("A") if "grid" in df.columns else "A"
 
     main_df = df[(df["label_noise"] == 0)]
 
     # ---------------- Table 1: methods x datasets -------------------------
-    t1 = agg_table(main_df[main_df["grid"] != "C"] if "grid" in main_df else main_df,
-                   ["dataset", "method"])
+    t1 = agg_table(main_df[main_df["grid"].isin(["A"])], ["dataset", "method"])
     t1["dataset"] = pd.Categorical(t1["dataset"], DS_ORDER)
     t1["method"] = pd.Categorical(t1["method"], METHOD_ORDER)
     t1 = t1.sort_values(["dataset", "method"])
@@ -80,7 +81,7 @@ def main():
     save_md(t1[show], os.path.join(TAB, "table_main.md"))
 
     # ---------------- Table 2: optimizers ---------------------------------
-    tb = main_df[(main_df["grid"] != "C")]
+    tb = main_df[(main_df["grid"].isin(["A", "B"]))]
     tb = tb[tb["method"] == "ce"] if "method" in tb else tb
     if len(tb):
         t2 = agg_table(tb, ["dataset", "optimizer"])
@@ -135,11 +136,47 @@ def main():
         fig.savefig(os.path.join(FIG, "fig_sharpness_rescale.png"), dpi=150)
         plt.close(fig)
 
+    # ---------------- Table 5: adversarial robustness (iteration 1) -------
+    ta = main_df[main_df["grid"] == "ADV"]
+    if len(ta):
+        eps_cols = sorted([c for c in ta.columns if c.startswith("adv_acc_eps")],
+                          key=lambda c: float(c.replace("adv_acc_eps", "")))
+        t5 = agg_table(ta, ["dataset", "method"])
+        t5["dataset"] = pd.Categorical(t5["dataset"], DS_ORDER)
+        t5["method"] = pd.Categorical(t5["method"], METHOD_ORDER)
+        t5 = t5.sort_values(["dataset", "method"])
+        show = [c for c in ["dataset", "method", "id_acc", "adv_auc"] + eps_cols
+                if c in t5.columns]
+        save_md(t5[show], os.path.join(TAB, "table_adv.md"))
+
+    # ---------------- Table 6: scale study (iteration 2) -------------------
+    ts = main_df[main_df["grid"] == "D"]
+    if len(ts):
+        t6 = agg_table(ts, ["variant", "dataset", "optimizer"])
+        variant_order = ["mlp_wide", "mlp_deep", "resnet64", "transformer"]
+        order = {v: i for i, v in enumerate(variant_order)}
+        t6 = t6.sort_values("variant", key=lambda s: s.map(order))
+        show = [c for c in ["variant", "dataset", "optimizer", "id_acc",
+                            "noise_auc", "domain_acc", "ncd_km_acc",
+                            "logit_margin_mean", "eff_rank"] if c in t6.columns]
+        save_md(t6[show], os.path.join(TAB, "table_scale.md"))
+
+    # ---------------- Table 7: self-labeling NCD (iteration 3) -------------
+    tg = main_df[main_df["grid"] == "S"]
+    if len(tg):
+        t7 = agg_table(tg, ["method"])
+        t7["method"] = pd.Categorical(t7["method"], METHOD_ORDER)
+        t7 = t7.sort_values("method")
+        show = [c for c in ["method", "ncd_km_acc", "ncd_anchor_acc",
+                            "ncd_sl_init", "ncd_sl_acc", "ncd_sl_conf",
+                            "novel_probe_acc", "eff_rank"] if c in t7.columns]
+        save_md(t7[show], os.path.join(TAB, "table_selflabel.md"))
+
     # ---------------- Correlations: rep metrics vs outcomes ---------------
     metric_cols = ["logit_margin_mean", "true_margin_mean", "sep_ratio",
                    "sep_ratio_novel", "eff_rank", "eff_rank_novel", "uniformity"]
     outcome_cols = ["id_acc", "noise_auc", "domain_acc",
-                    "ncd_km_acc", "novel_probe_acc"]
+                    "ncd_km_acc", "novel_probe_acc", "ncd_sl_acc", "adv_auc"]
     pairs = []
     pool = df.copy()
     for a in metric_cols:

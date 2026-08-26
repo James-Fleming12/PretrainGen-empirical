@@ -50,3 +50,13 @@ def simclr_loss(z1, z2, temperature=0.2):
     sim.masked_fill_(eye, float("-inf"))
     loss = -pos.float() * F.log_softmax(sim, dim=1)
     return loss.sum() / pos.float().sum()
+
+
+def acl_loss(z_benign, z_adv, temperature=0.2, beta=1.0):
+    """Adversarial contrastive loss (rob-con-gen): InfoNCE between benign and
+    adversarial views, plus a global benign<->adversarial feature divergence
+    penalty that encourages a single representation to cover both."""
+    nce = simclr_loss(z_benign, z_adv, temperature=temperature)
+    div = (F.normalize(z_benign, dim=1) - F.normalize(z_adv, dim=1)) \
+        .pow(2).sum(1).mean()
+    return nce + beta * div

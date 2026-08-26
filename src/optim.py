@@ -59,18 +59,21 @@ class Muon(Optimizer):
 
 
 def make_muon_optimizer(model, muon_lr=0.02, adam_lr=1e-3, wd=1e-4):
-    """Muon for 2D+ hidden weights, AdamW for biases/heads/last layer."""
+    """Muon for 2D+ hidden weights, AdamW for biases/heads/embeddings/last layer."""
+    import torch.nn as nn
     last_linear = None
+    embedding_params = set()
     for m in model.modules():
-        import torch.nn as nn
         if isinstance(m, nn.Linear):
             last_linear = m
+        if isinstance(m, nn.Embedding):
+            embedding_params.add(m.weight.data_ptr())
     muon_params, adam_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         is_head = last_linear is not None and p.data_ptr() == last_linear.weight.data_ptr()
-        if p.ndim >= 2 and not is_head:
+        if p.ndim >= 2 and not is_head and p.data_ptr() not in embedding_params:
             muon_params.append(p)
         else:
             adam_params.append(p)

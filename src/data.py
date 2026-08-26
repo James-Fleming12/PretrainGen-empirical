@@ -369,11 +369,99 @@ def aug_images(x, strength=0.2):
     return one(x), one(x)
 
 
+# ---------------------------------------------------------------------------
+# 5. Synthetic sequences for transformers (scale study)
+# ---------------------------------------------------------------------------
+
+def make_sequences(
+    n_classes=6,
+    vocab=16,
+    seq_len=24,
+    ood_len=36,
+    n_per_class=400,
+    seed=0,
+):
+    """Each sequence contains exactly one class-defining 'key' bigram planted
+    among distractor tokens. Class = which key bigram is present.
+
+    OOD split uses longer sequences (same task, harder pooling);
+    corruption = random token replacement (eval-time 'noise').
+    """
+    rng = np.random.default_rng(seed)
+    bigrams = set()
+    while len(bigrams) < n_classes:
+        a, b = rng.integers(0, vocab, 2)
+        if a != b:
+            bigrams.add((int(a), int(b)))
+    bigrams = sorted(bigrams)
+
+    def gen(n_pc, L, g):
+        xs, ys = [], []
+        for c in range(n_classes):
+            for _ in range(n_pc):
+                toks = g.integers(0, vocab, L)
+                pos = g.integers(0, L - 1)
+                toks[pos], toks[pos + 1] = bigrams[c]
+                xs.append(toks)
+                ys.append([c])
+        idx = g.permutation(len(xs))
+        return (np.stack(xs)[idx], np.concatenate(ys)[idx])
+
+    g = np.random.default_rng(seed + 3)
+    x_tr, y_tr = gen(int(n_per_class * 0.7), seq_len, g)
+    x_te, y_te = gen(int(n_per_class * 0.3), seq_len, g)
+    x_ood, y_ood = gen(int(n_per_class * 0.3), ood_len, g)
+
+    import torch
+    return {
+        "x_train": torch.tensor(x_tr, dtype=torch.long),
+        "y_train": torch.tensor(y_tr, dtype=torch.long),
+        "x_test": torch.tensor(x_te, dtype=torch.long),
+        "y_test": torch.tensor(y_te, dtype=torch.long),
+        "x_heldout": torch.tensor(x_ood, dtype=torch.long),
+        "y_heldout": torch.tensor(y_ood, dtype=torch.long),
+        "heldout_domain": "len" + str(ood_len),
+        "novel_x": None, "novel_y": None,
+        "domains": None,
+        "meta": {"name": "seq", "arch": "transformer", "input_dim": seq_len,
+                 "vocab": vocab, "max_len": ood_len + 8,
+                 "n_classes": n_classes},
+    }
+
+
+def corrupt_tokens(x, p, vocab, rng=None):
+    """Random token replacement with prob p per position."""
+    import torch
+    if p <= 0:
+        return x
+    mask = torch.rand(x.shape, device=x.device) < p
+    repl = torch.randint(0, vocab, x.shape, device=x.device)
+    return torch.where(mask, repl, x)
+
+
+def aug_sequences(x, vocab):
+    """Two independent views: random token replacement."""
+    import torch
+
+    def one(v):
+        mask = torch.rand(v.shape) < 0.1
+        repl = torch.randint(0, vocab, v.shape)
+        return torch.where(mask, repl, v)
+
+    return one(x.clone()), one(x.clone())
+
+
 DATASET_BUILDERS = {
     "blobs_hard": lambda seed: make_blobs_margins(delta=1.0, seed=seed),
     "blobs_mid": lambda seed: make_blobs_margins(delta=2.0, seed=seed),
     "blobs_easy": lambda seed: make_blobs_margins(delta=4.0, seed=seed),
     "hier_ncd": lambda seed: make_hier_ncd(seed=seed),
+    # harder discovery problem: subclasses nearly overlap at input space
+    # (raw k-means ~0.64), so representation quality and pipeline refinement
+    # (SCAN-style self-labeling) have headroom to matter
+    "hier_ncd_hard": lambda seed: make_hier_ncd(seed=seed, subcls_dist=1.0,
+                                                intra_var=1.2),
     "domains_vec": lambda seed: make_domains_vector(seed=seed),
     "domains_vec_spur": lambda seed: make_domains_vector(seed=seed, spurious=True),
+    "seq": lambda seed: make_sequences(seed=seed),
 }
