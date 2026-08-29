@@ -266,7 +266,30 @@ Discovery accuracy on `hier_ncd_hard` novel classes:
 
 ---
 
-## 7. Next steps
+## 7. ID vs OOD generalization
+
+The battery (§1.3) evaluates every method under both in-distribution (novel-class
+discovery) and out-of-distribution (noise, domain shift, shortcuts, label noise)
+protocols. The two settings select **almost disjoint methods and metrics**; a
+leaderboard from one does not transfer to the other.
+
+| | **ID generalization** (novel-class discovery) | **OOD generalization** (noise, domain shift, shortcuts) |
+|---|---|---|
+| **Methods that work** | Self-supervised: **SimCLR** (0.98 NCD acc; never saw a label). Supervised methods cluster at 0.67–0.77, **SupCon is worst** (0.674). | Contrastive/self-supervised for noise & vector domain shift; **SupCon's label supervision** partially survives the shapes color shortcut (0.242 vs 0.06 CE). Muon's margin inflation buys nothing. |
+| **Methods that don't** | SupCon & other seen-class-separation losses — they optimize the wrong geometry for discovery. **Self-labeling collapses** the best substrate (SimCLR 0.55 → 0.21 in 2/3 seeds, §6.3); anchored k-means drags novel clusters toward seen structure. | **Angular-margin `lm`** degrades fastest under noise despite largest margins; SAM/flatness does not help; **every method except SupCon falls into the shapes color shortcut**; adversarial training (`adv_ce`) is redundant once margins are healthy. |
+| **What you need** | **Uniform, high-rank features**; separation measured on the *novel* population (`sep_ratio_novel`, ρ=+0.74). Cluster-friendly but locally-linear geometry (neither extreme provides it). | **Healthy input margins** for noise/adversarial (R/r > threshold, §1.1); **high effective rank** (ρ=0.77) and **uniformity** (ρ=−0.82) for domain transfer; augmentation-defined invariances must cover the threat (L2 balls in pixel space do not, §6.1). |
+| **What predicts it** | `sep_ratio_novel` (+) — seen-class `sep_ratio` *anti*-predicts NCD (ρ=−0.68, takeaway 2). Margin metrics must be evaluated on the population you generalize to. | `sep_ratio` on seen classes (ρ=0.88 noise), effective rank + uniformity (transfer). **Logit margin is a Simpson's-paradox trap** (pooled ρ=0.53 driven by dataset difficulty, §3.4). Sharpness predicts nothing (8-orders-of-magnitude rescale invariance, §3.3). |
+
+**Key contrasts:**
+
+1. **Different geometry is predictive.** Seen-class separation predicts OOD noise robustness but actively hurts novel-class discovery; the same metric flips sign when measured on the target population (§3.4). There is no single "good representation" — the evaluation protocol defines what geometry matters.
+2. **The same method rarely wins both.** SimCLR dominates discovery and vector domain shift but is the most PGD-fragile method on images (0.829 vs 0.848–0.864, §6.1) and the only method whose substrate self-labeling destroys (0.246 drop, §6.3). SupCon is the OOD-shortcut winner but the worst discovery substrate. No method leads both.
+3. **Label structure is a liability for ID, a crutch for OOD.** Supervision maximizes seen-class separation (bad for discovery) but its shortcut-consistent label signal is what lets SupCon escape the color trap.
+4. **Closed-set ID accuracy is uninformative.** It saturates at 1.0 everywhere and separates nothing (takeaway 8) — only the discovery/robustness/domain columns discriminate, and each ranks methods differently.
+
+---
+
+## 8. Next steps
 
 - [ ] More seeds + seed-vs-outcome variance decomposition
 - [ ] Spurious-correlation sweep (ρ ∈ {0.5, 0.7, 0.9, 0.99}) to find where each method's shortcut reliance kicks in
